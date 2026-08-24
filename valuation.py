@@ -9,6 +9,8 @@ QTY_PATTERNS = [
     re.compile(r"\b(?:lot\s+of|qty\.?|quantity\s*[:=-]?|lot\s*[:=-]?)\s*\(?\s*(\d{1,5})\s*\)?", re.I),
     re.compile(r"^\s*(\d{1,5})\s*[xX]\b"),
     re.compile(r"\b(\d{1,5})\s*[xX]\s+(?:apple|dell|hp|lenovo|acer|cisco|laptop|computer|monitor|ipad|iphone|chromebook)", re.I),
+    # Common government-auction wording: "38 Lenovo Laptops", "40 Dell Desktops".
+    re.compile(r"^\s*(\d{1,5})\s+(?:apple|dell|hp|lenovo|acer|cisco|laptops?|computers?|desktops?|monitors?|ipads?|iphones?|chromebooks?)\b", re.I),
 ]
 
 STOPWORDS = {
@@ -41,9 +43,15 @@ def first(d: dict, keys: Iterable[str], default=None):
 
 
 def normalize_listing(raw: dict) -> Dict[str, Any]:
-    title = str(first(raw, ["title", "name", "lotTitle", "description"], "Untitled lot"))
-    current_bid = fnum(first(raw, ["currentBid", "current_bid", "price", "bid", "highBid", "amount"], 0))
-    loc = first(raw, ["location", "itemLocation", "address"], "")
+    title = str(first(raw, [
+        "title", "listingTitle", "listing_title", "lotTitle", "lot_title",
+        "itemName", "item_name", "name", "headline", "shortTitle", "description"
+    ], "Untitled lot"))
+    current_bid = fnum(first(raw, [
+        "currentBid", "current_bid", "currentPrice", "current_price",
+        "highBid", "high_bid", "price", "bid", "amount"
+    ], 0))
+    loc = first(raw, ["location", "itemLocation", "item_location", "address"], "")
     if isinstance(loc, dict):
         parts = [loc.get(x) for x in ("city", "state", "postalCode") if loc.get(x)]
         location = ", ".join(map(str, parts))
@@ -58,9 +66,11 @@ def normalize_listing(raw: dict) -> Dict[str, Any]:
         "current_bid": current_bid,
         "location": location,
         "state": state,
-        "end_date": str(first(raw, ["endDate", "end_date", "closeDate", "auctionEnd", "expiresAt"], "")),
-        "condition": str(first(raw, ["condition", "itemCondition"], "")),
-        "source_url": str(first(raw, ["sourceUrl", "source_url", "url", "listingUrl", "webUrl"], "")),
+        "end_date": str(first(raw, ["endDate", "end_date", "endsAt", "ends_at", "endTime", "closeDate", "close_at", "auctionEnd", "expiresAt"], "")),
+        "condition": str(first(raw, ["condition", "itemCondition", "item_condition"], "")),
+        "source_url": str(first(raw, ["sourceUrl", "source_url", "url", "listingUrl", "listing_url", "webUrl"], "")),
+        "source": str(first(raw, ["source", "platform", "sourcePlatform", "source_platform", "marketplace", "auctionPlatform"], "Unknown")),
+        "quantity_hint": int(fnum(first(raw, ["quantity", "qty", "itemCount", "item_count", "unitCount", "unit_count"], 0), 0)),
         "raw": raw,
     }
 
@@ -94,6 +104,58 @@ def product_query(title: str) -> str:
             break
     return " ".join(kept).strip() or title[:80]
 
+
+
+def infer_listing_quantity(lot: Dict[str, Any]) -> int:
+    hint = int(lot.get("quantity_hint") or 0)
+    if 1 <= hint <= 10000:
+        return hint
+    return infer_quantity(str(lot.get("title") or ""))
+
+
+def source_key(source: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (source or "").lower())
+
+
+def estimated_buyer_premium(source: str, fallback_pct: float = 0.10) -> tuple[float, str]:
+    """Conservative source-level estimate; listing terms always control."""
+    key = source_key(source)
+    if "gsa" in key:
+        return 0.0, "GSA default estimate"
+    if "govdeals" in key:
+        return 0.10, "GovDeals median estimate"
+    if "publicsurplus" in key:
+        return 0.07, "Public Surplus median estimate"
+    return max(0.0, fallback_pct), "fallback estimate"
+
+
+def research_priority(lot: Dict[str, Any]) -> int:
+    """Score lots for manual resale research before comps exist.
+
+    This is not a profitability score. It simply pushes recognizable bulk lots
+    with useful model detail and low-ish bid/unit toward the top of the queue.
+    """
+    title = str(lot.get("title") or "")
+    low = title.lower()
+    qty = infer_listing_quantity(lot)
+    bid = max(0.0, fnum(lot.get("current_bid"), 0))
+    per = bid / max(1, qty)
+    score = 0
+    if qty >= 5: score += 15
+    if qty >= 10: score += 15
+    if qty >= 25: score += 15
+    if qty >= 50: score += 10
+    if any(b in low for b in ("dell", "lenovo", "thinkpad", "latitude", "optiplex", "apple", "macbook", "ipad", "iphone", "hp ", "elitebook", "probook", "cisco")):
+        score += 20
+    if MODEL_TOKEN.search(title):
+        score += 10
+    if any(s in low for s in ("gb", "ssd", "ram", "gen ", "core i", "m1", "m2", "m3", "m4")):
+        score += 10
+    if per <= 50: score += 20
+    elif per <= 150: score += 15
+    elif per <= 300: score += 10
+    elif per <= 600: score += 5
+    return min(100, score)
 
 
 def ebay_query(title: str) -> str:

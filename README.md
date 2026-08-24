@@ -1,6 +1,6 @@
-# Government Electronics Arbitrage Scanner V1.5 — Streamlit Cloud Ready
+# Government Electronics Arbitrage Scanner V1.6 — All-Source Bulk-Lot Research
 
-V1.5 keeps the V1.4 no-eBay-API workflow and adds safe, simple free sharing through Streamlit Community Cloud.
+V1.6 keeps the no-eBay-API + Streamlit Cloud workflow and fixes the scanner so it no longer forces `source=gsa`. It requests every GovAuctions source available to your API response and prioritizes large recognizable electronics lots for research.
 
 ## What it does
 
@@ -40,3 +40,17 @@ The app reads `GOVAUCTIONS_API_KEY` from Streamlit Secrets. It never displays th
 ## Important
 
 This is decision-support software and does not place bids or make purchases. Marketplace asking prices are not guaranteed sale prices. Verify the exact product, quantity, condition, fees, tax, pickup/freight, payment rules and resale demand before committing capital.
+
+
+## What changed in V1.6
+
+- Removed the accidental hard-coded `source=gsa` request.
+- Shows the source mix returned by your GovAuctions API after each scan.
+- Adds **Research First** for bulk electronics lots.
+- Adds **Minimum lot quantity** and research-queue sorting.
+- Improves quantity detection for titles like `38 Lenovo Laptops` and explicit API quantity fields.
+- Adds source/platform, bid per unit and research priority to the tables.
+- Uses source-level buyer-premium estimates for recognized GSA/GovDeals/Public Surplus lots, with a user fallback. Verify every listing's actual terms.
+- Stops applying the GSA credit-card ceiling to non-GSA listings; other sources are marked **verify source payment rules**.
+
+If a V1.6 live scan still returns only GSA, the scanner will warn you. That would indicate the current GovAuctions API response/plan is limiting source coverage, rather than a GSA-only filter in this code.

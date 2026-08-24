@@ -1,4 +1,4 @@
-# Deploy V1.5 to Streamlit Community Cloud
+# Deploy V1.6 to Streamlit Community Cloud
 
 This folder is ready to upload to GitHub and deploy on Streamlit Community Cloud.
 
@@ -49,7 +49,7 @@ Do not put those values directly in `app.py`, GitHub, README files, screenshots,
 
 ## What is different in cloud mode
 
-V1.5 deliberately does **not** save everybody's marketplace comps into one server file. Each visitor gets a separate session comp store.
+V1.6 deliberately does **not** save everybody's marketplace comps into one server file. Each visitor gets a separate session comp store.
 
 - Use **Comp data -> Export comps JSON** to save your research.
 - On a later session, use **Import comps JSON** to restore it.

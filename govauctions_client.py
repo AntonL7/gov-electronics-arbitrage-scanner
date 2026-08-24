@@ -53,8 +53,14 @@ def search_listings(
     price_max: float | None = None,
     limit: int = 100,
     pages: int = 3,
+    source: str = "",
 ) -> List[dict]:
-    """Fetch up to pages*limit GSA listings using the sanctioned GovAuctions Data API."""
+    """Fetch live GovAuctions listings.
+
+    V1.6 deliberately does NOT force source=gsa. Omitting the source parameter lets
+    the GovAuctions API return every source available to the user's API plan/
+    endpoint. A source may still be supplied explicitly for troubleshooting.
+    """
     all_items: List[dict] = []
     limit = max(1, min(int(limit), 100))
     pages = max(1, min(int(pages), 50))
@@ -62,11 +68,12 @@ def search_listings(
         params: Dict[str, Any] = {
             "country": "US",
             "category": category,
-            "source": "gsa",
             "active": "true",
             "limit": limit,
             "offset": page * limit,
         }
+        if source:
+            params["source"] = source.strip()
         if state:
             params["state"] = state.upper().strip()
         if keyword:
@@ -82,11 +89,12 @@ def search_listings(
         all_items.extend(items)
         if len(items) < limit:
             break
-    # Dedupe defensively
+
+    # Dedupe defensively across pages/sources.
     seen = set()
     out = []
     for item in all_items:
-        key = str(item.get("id") or item.get("listingId") or item.get("lotId") or item.get("url") or item)
+        key = str(item.get("id") or item.get("listingId") or item.get("lotId") or item.get("sourceUrl") or item.get("url") or item)
         if key not in seen:
             seen.add(key)
             out.append(item)

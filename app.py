@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import hmac
 import json
+from collections import Counter
 from pathlib import Path
 
 import pandas as pd
@@ -12,7 +13,10 @@ from dotenv import load_dotenv
 from demo_data import DEMO_COMPS, DEMO_LISTINGS
 from govauctions_client import GovAuctionsError, search_listings
 from market_comps import SOURCES, load_store, save_store, search_links, summarize_record
-from valuation import classify_deal, economics, infer_quantity, normalize_listing, product_query
+from valuation import (
+    classify_deal, economics, estimated_buyer_premium, infer_listing_quantity,
+    normalize_listing, product_query, research_priority, source_key
+)
 
 load_dotenv()
 
@@ -35,7 +39,7 @@ def _bool_setting(name: str, default: bool = False) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
-APP_VERSION = "V1.5 — Streamlit Cloud Ready"
+APP_VERSION = "V1.6 — All-Source Bulk-Lot Research"
 STORE_PATH = Path(__file__).with_name("comp_store.json")
 GOVAUCTIONS_API_KEY = str(_setting("GOVAUCTIONS_API_KEY", "") or "").strip()
 if GOVAUCTIONS_API_KEY.upper().startswith("PASTE_YOUR_"):
@@ -72,7 +76,7 @@ if APP_PASSWORD and not st.session_state.get("_scanner_authenticated", False):
     st.stop()
 
 st.title("📡 Government Electronics Arbitrage Scanner")
-st.markdown('<div class="hero">No eBay API required: scan government lots, open marketplace searches, enter observed comps, and instantly calculate profit + maximum safe bid.</div>', unsafe_allow_html=True)
+st.markdown('<div class="hero">Scan every GovAuctions source your API returns, push large recognizable electronics lots to the top, enter observed resale comps, and calculate profit + maximum safe bid.</div>', unsafe_allow_html=True)
 
 with st.sidebar:
     st.header("Connection")
@@ -102,6 +106,8 @@ with st.sidebar:
     keyword = st.text_input("Keyword", value="", placeholder="e.g. Dell Latitude").strip()
     max_bid_filter = st.number_input("Maximum current bid", min_value=0.0, value=80000.0, step=1000.0)
     pages = st.slider("Pages to scan", 1, 10, 3, help="Up to 100 sanctioned GovAuctions listings per API page.")
+    min_lot_qty = st.number_input("Minimum lot quantity", min_value=1, max_value=10000, value=1, step=1, help="Set this to 5, 10, 20, etc. when you only want bulk lots.")
+    research_sort = st.selectbox("Research queue", ["Best research priority", "Biggest quantity", "Lowest bid per unit", "Highest current bid"], index=0)
 
     st.divider()
     st.header("Deal assumptions")
@@ -111,7 +117,8 @@ with st.sidebar:
     freight = st.number_input("Pickup / freight per lot", min_value=0.0, value=400.0, step=50.0)
     refurb_per = st.number_input("Testing / refurb per unit", min_value=0.0, value=20.0, step=5.0)
     with st.expander("Advanced assumptions"):
-        buyer_premium = st.slider("Buyer premium", 0, 25, 0, 1) / 100
+        use_source_premium = st.toggle("Use source-level buyer-premium estimates", value=True, help="Uses 0% for GSA, ~10% GovDeals, ~7% Public Surplus where recognized. Always verify the individual lot terms.")
+        buyer_premium = st.slider("Fallback buyer premium", 0, 25, 10, 1) / 100
         watch_band = st.slider("WATCH starts at % of max safe bid", 50, 100, 85, 5) / 100
         low_confidence_cutoff = st.slider("Low-confidence cutoff", 0, 100, 55, 5)
         min_comp_count = st.slider("Minimum comps for confidence", 1, 12, 3, 1)
@@ -134,6 +141,7 @@ else:
 def apply_filters(raw):
     rows = [normalize_listing(x) for x in raw]
     rows = [x for x in rows if x["current_bid"] <= max_bid_filter]
+    rows = [x for x in rows if infer_listing_quantity(x) >= int(min_lot_qty)]
     if keyword:
         rows = [x for x in rows if keyword.lower() in x["title"].lower()]
     if state:
@@ -152,7 +160,7 @@ def scan_lots():
     )
     return apply_filters(raw)
 
-scan_signature = (demo_mode, state, keyword.lower(), float(max_bid_filter), int(pages))
+scan_signature = (demo_mode, state, keyword.lower(), float(max_bid_filter), int(pages), int(min_lot_qty))
 if st.button("🔎 Scan electronics", type="primary", use_container_width=True):
     try:
         with st.spinner("Scanning government electronics..."):
@@ -232,12 +240,16 @@ def comp_record_for(lot_id: str) -> dict:
 
 
 def calculate(lot: dict) -> dict:
-    qty = infer_quantity(lot["title"])
+    qty = infer_listing_quantity(lot)
     rec = comp_record_for(lot["id"])
     summary = summarize_record(rec, resale_discount)
+    if use_source_premium:
+        premium_pct, premium_basis = estimated_buyer_premium(lot.get("source", ""), buyer_premium)
+    else:
+        premium_pct, premium_basis = buyer_premium, "manual fallback"
     econ = economics(
         current_bid=lot["current_bid"], quantity=qty,
-        expected_unit_resale=summary["expected"], buyer_premium_pct=buyer_premium,
+        expected_unit_resale=summary["expected"], buyer_premium_pct=premium_pct,
         freight=freight, refurbishment_per_unit=refurb_per,
         selling_fee_pct=selling_fee, target_profit_pct=target_profit,
     )
@@ -250,6 +262,7 @@ def calculate(lot: dict) -> dict:
     return {
         "lot": lot, "qty": qty, "record": rec, "summary": summary, "econ": econ, "deal": deal,
         "all_in": all_in, "fit": all_in <= credit_capacity,
+        "research_score": research_priority(lot), "premium_pct": premium_pct, "premium_basis": premium_basis,
     }
 
 calcs = [calculate(lot) for lot in lots]
@@ -262,7 +275,16 @@ c3.metric("🟡 Watch", sum(x["deal"]["code"]=="WATCH" for x in calcs))
 c4.metric("🟣 Need comps", sum(x["deal"]["code"]=="NEEDS_COMPS" for x in calcs))
 c5.metric("Shortlist", len(opp))
 
-opp_tab, work_tab, all_tab, math_tab = st.tabs(["⭐ Best Opportunities", "🧭 Comp Workbench", "📋 All Scanned Lots", "⚙️ Assumptions & Math"])
+source_counts = Counter((x["lot"].get("source") or "Unknown") for x in calcs)
+source_text = " · ".join(f"{name}: {count}" for name, count in source_counts.most_common(8))
+st.caption(f"Sources returned by your API: {source_text}")
+known_source_keys = {source_key(name) for name in source_counts if source_key(name) not in {"unknown", ""}}
+if known_source_keys and all("gsa" in k for k in known_source_keys):
+    st.warning("Your current API response appears to contain only GSA listings. V1.6 no longer forces GSA; if GovDeals/Public Surplus still do not appear, that limitation is coming from the GovAuctions API/plan rather than this scanner.")
+elif not known_source_keys:
+    st.caption("The API response did not expose recognizable source labels for this scan, so platform-specific payment rules must be verified from each source-auction link.")
+
+opp_tab, research_tab, work_tab, all_tab, math_tab = st.tabs(["⭐ Best Opportunities", "🔥 Research First", "🧭 Comp Workbench", "📋 All Scanned Lots", "⚙️ Assumptions & Math"])
 
 with opp_tab:
     if not opp:
@@ -283,9 +305,50 @@ with opp_tab:
                 st.link_button("Open auction", lot["source_url"])
             st.divider()
 
+with research_tab:
+    st.subheader("Bulk lots worth researching first")
+    st.caption("This is a research-priority ranking, not a profitability verdict. It favors larger recognizable lots with useful model detail and lower bid/unit.")
+    needs = [x for x in calcs if x["deal"]["code"] == "NEEDS_COMPS"]
+    if research_sort == "Biggest quantity":
+        needs = sorted(needs, key=lambda x: (x["qty"], x["research_score"]), reverse=True)
+    elif research_sort == "Lowest bid per unit":
+        needs = sorted(needs, key=lambda x: (x["lot"]["current_bid"] / max(1, x["qty"]), -x["qty"]))
+    elif research_sort == "Highest current bid":
+        needs = sorted(needs, key=lambda x: x["lot"]["current_bid"], reverse=True)
+    else:
+        needs = sorted(needs, key=lambda x: (x["research_score"], x["qty"]), reverse=True)
+    if not needs:
+        st.success("No unpriced lots remain in this scan.")
+    else:
+        rows=[]
+        for x in needs[:100]:
+            lot=x["lot"]
+            rows.append({
+                "Priority": x["research_score"], "Qty": x["qty"], "Bid": lot["current_bid"],
+                "Bid/unit": lot["current_bid"] / max(1, x["qty"]), "Auction": lot["title"],
+                "Source": lot.get("source") or "Unknown", "Location": lot["location"],
+            })
+        rdf=pd.DataFrame(rows)
+        st.dataframe(rdf, use_container_width=True, hide_index=True, column_config={
+            "Bid": st.column_config.NumberColumn(format="$%.0f"),
+            "Bid/unit": st.column_config.NumberColumn(format="$%.0f"),
+            "Priority": st.column_config.ProgressColumn(min_value=0, max_value=100),
+        })
+        top=needs[0]
+        st.info(f"Start with: **{top['lot']['title']}** — {top['qty']} units, ${top['lot']['current_bid']/max(1,top['qty']):,.0f} current bid/unit, source {top['lot'].get('source') or 'Unknown'}.")
+
 with work_tab:
     st.subheader("1. Pick a lot")
-    options = {f"{x['deal']['label']}  |  ${x['lot']['current_bid']:,.0f}  |  {x['lot']['title']}": x for x in calcs}
+    work_calcs = list(calcs)
+    if research_sort == "Biggest quantity":
+        work_calcs = sorted(work_calcs, key=lambda x: (x["qty"], x["research_score"]), reverse=True)
+    elif research_sort == "Lowest bid per unit":
+        work_calcs = sorted(work_calcs, key=lambda x: (x["lot"]["current_bid"] / max(1, x["qty"]), -x["qty"]))
+    elif research_sort == "Highest current bid":
+        work_calcs = sorted(work_calcs, key=lambda x: x["lot"]["current_bid"], reverse=True)
+    else:
+        work_calcs = sorted(work_calcs, key=lambda x: (x["deal"]["code"] == "NEEDS_COMPS", x["research_score"], x["qty"]), reverse=True)
+    options = {f"P{x['research_score']:02d} | Qty {x['qty']} | {x['lot'].get('source') or 'Unknown'} | ${x['lot']['current_bid']:,.0f} | {x['lot']['title']}": x for x in work_calcs}
     selected_label = st.selectbox("Auction", list(options.keys()))
     x = options[selected_label]
     lot = x["lot"]
@@ -295,11 +358,13 @@ with work_tab:
         st.session_state[q_key] = q_default
     query = st.text_input("Product search", key=q_key, help="Edit this if the auction title has extra words or the exact model is unclear.")
 
-    a,b,c,d = st.columns(4)
+    a,b,c,d,e = st.columns(5)
     a.metric("Current bid", f"${lot['current_bid']:,.0f}")
     b.metric("Quantity", x["qty"])
-    c.metric("Location", lot["location"] or "—")
-    d.metric("Ends", lot["end_date"][:16].replace("T"," ") if lot["end_date"] else "—")
+    c.metric("Bid / unit", f"${lot['current_bid']/max(1,x['qty']):,.0f}")
+    d.metric("Source", lot.get("source") or "Unknown")
+    e.metric("Location", lot["location"] or "—")
+    st.caption(f"Ends: {lot['end_date'][:16].replace('T',' ') if lot['end_date'] else '—'} · research priority {x['research_score']}/100")
     if lot["source_url"]:
         st.link_button("🏛️ Open source auction", lot["source_url"], use_container_width=True)
 
@@ -346,10 +411,15 @@ with work_tab:
     k5.metric("Projected ROI", f"{econ.roi_pct:.1f}%" if summary["count"] else "—")
     if summary["count"]:
         st.caption(f"Valuation method: {summary['method']} · {summary['count']} prices across {summary['source_count']} source(s) · confidence {summary['confidence']}% · entered median ${summary['median']:,.0f}")
-    if lot["current_bid"] <= 24999.99:
-        st.success("Card payment check: current bid is within the $24,999.99 GSA card transaction ceiling; the issuer still has to approve the charge.")
+    st.caption(f"Buyer-premium assumption used: {x['premium_pct']*100:.1f}% ({x['premium_basis']}). Verify the individual auction terms before bidding.")
+    skey = source_key(lot.get("source", ""))
+    if "gsa" in skey:
+        if lot["current_bid"] <= 24999.99:
+            st.success("Payment check: this GSA bid is within the $24,999.99 card transaction ceiling; issuer approval still applies.")
+        else:
+            st.warning("Payment check: this GSA bid exceeds the $24,999.99 card transaction ceiling. Plan on another payment method.")
     else:
-        st.warning("Card payment check: current bid exceeds the $24,999.99 GSA card transaction ceiling. Plan on another payment method for a GSA purchase.")
+        st.info(f"Payment check: {lot.get('source') or 'this source'} has source/seller-specific payment rules. Verify card limits, buyer premium and payment deadline on the source auction before bidding.")
 
 with all_tab:
     table=[]
@@ -357,16 +427,18 @@ with all_tab:
     for x in calcs:
         lot,econ,summary,deal=x["lot"],x["econ"],x["summary"],x["deal"]
         table.append({
-            "Verdict":deal["label"], "Auction":lot["title"], "Qty":x["qty"],
-            "Bid":econ.purchase_price, "Comp $/unit":summary["expected"] if summary["count"] else None,
+            "Verdict":deal["label"], "Priority":x["research_score"], "Auction":lot["title"], "Source":lot.get("source") or "Unknown", "Qty":x["qty"],
+            "Bid":econ.purchase_price, "Bid/unit":econ.purchase_price/max(1,x["qty"]), "Comp $/unit":summary["expected"] if summary["count"] else None,
             "Max safe bid":econ.max_safe_bid if summary["count"] else None,
             "Profit":econ.net_profit if summary["count"] else None, "ROI %":econ.roi_pct if summary["count"] else None,
             "Comps":summary["count"], "Confidence %":summary["confidence"], "Location":lot["location"],
             "_rank":rank.get(deal["code"],9),
         })
-    df=pd.DataFrame(table).sort_values(["_rank","Profit"], ascending=[True,False]).drop(columns=["_rank"])
+    df=pd.DataFrame(table).sort_values(["_rank","Priority","Qty"], ascending=[True,False,False]).drop(columns=["_rank"])
     st.dataframe(df, use_container_width=True, hide_index=True, column_config={
+        "Priority":st.column_config.ProgressColumn(min_value=0, max_value=100),
         "Bid":st.column_config.NumberColumn(format="$%.0f"),
+        "Bid/unit":st.column_config.NumberColumn(format="$%.0f"),
         "Comp $/unit":st.column_config.NumberColumn(format="$%.0f"),
         "Max safe bid":st.column_config.NumberColumn(format="$%.0f"),
         "Profit":st.column_config.NumberColumn(format="$%.0f"),
@@ -375,15 +447,17 @@ with all_tab:
     st.download_button("⬇️ Download current scan CSV", df.to_csv(index=False).encode(), "government_electronics_scan.csv", "text/csv", use_container_width=True)
 
 with math_tab:
-    st.subheader("How V1.5 values a lot")
+    st.subheader("How V1.6 values a lot")
     st.markdown("""
-1. You open normal marketplace searches and enter realistic comparable prices.
-2. If **3+ eBay Sold** prices are entered, the scanner anchors primarily on their median. Otherwise it uses the median of all entered prices.
-3. It applies your **safety haircut** to avoid treating asking prices as guaranteed sale prices.
-4. Revenue = conservative resale price × quantity.
-5. It subtracts selling fees, buyer premium, freight and testing/refurbishment.
-6. **Maximum Safe Bid** is the highest auction bid that still preserves your selected target return.
-7. Minimum profit/ROI settings only filter the shortlist; they never change the underlying verdict.
+1. V1.6 asks GovAuctions for **all sources available to your API response**; it no longer forces GSA-only results.
+2. The Research First score pushes larger recognizable electronics lots toward the top. It is not a profit estimate.
+3. You open normal marketplace searches and enter realistic comparable prices.
+4. If **3+ eBay Sold** prices are entered, the scanner anchors primarily on their median. Otherwise it uses the median of all entered prices.
+5. It applies your **safety haircut** to avoid treating asking prices as guaranteed sale prices.
+6. Revenue = conservative resale price × quantity.
+7. It subtracts selling fees, buyer premium, freight and testing/refurbishment.
+8. **Maximum Safe Bid** is the highest auction bid that still preserves your selected target return.
+9. Minimum profit/ROI settings only filter the shortlist; they never change the underlying verdict.
 """)
     st.caption("This is decision-support software, not an appraisal. Verify model/specs, locks, batteries, drives, condition, quantity, freight, taxes/premiums, payment rules and actual resale demand before bidding.")
 
